@@ -111,6 +111,33 @@ public sealed class BinauralEngine : IDisposable
 
         if (_hrirDatabase.Count > 0)
         {
+            float globalMax = 0f;
+            foreach (var entry in _hrirDatabase)
+            {
+                for (int i = 0; i < _irLength; i++)
+                {
+                    float al = Math.Abs(entry.Left[i]);
+                    float ar = Math.Abs(entry.Right[i]);
+                    if (al > globalMax) globalMax = al;
+                    if (ar > globalMax) globalMax = ar;
+                }
+            }
+            if (globalMax > 1e-5f)
+            {
+                float globalScale = 0.5f / globalMax;
+                foreach (var entry in _hrirDatabase)
+                {
+                    for (int i = 0; i < _irLength; i++)
+                    {
+                        entry.Left[i] *= globalScale;
+                        entry.Right[i] *= globalScale;
+                    }
+                }
+            }
+        }
+
+        if (_hrirDatabase.Count > 0)
+        {
             _usingMeasuredDataset = true;
             DatasetStatus = $"Loaded {_hrirDatabase.Count} embedded HRIR pairs";
         }
@@ -336,8 +363,8 @@ public sealed class BinauralEngine : IDisposable
                 _delayIdx++;
                 if (_delayIdx >= _irLength) _delayIdx = 0;
 
-                buffer[offset + f * 2] = Math.Clamp(outL * _currentGain * _masterVolume, -1f, 1f);
-                buffer[offset + f * 2 + 1] = Math.Clamp(outR * _currentGain * _masterVolume, -1f, 1f);
+                buffer[offset + f * 2] = Math.Clamp(outL * _currentGain * _masterVolume * 2.5f, -1f, 1f);
+                buffer[offset + f * 2 + 1] = Math.Clamp(outR * _currentGain * _masterVolume * 2.5f, -1f, 1f);
             }
         }
         return count;
@@ -358,6 +385,7 @@ public sealed class BinauralEngine : IDisposable
         public int Read(float[] buffer, int offset, int count) => _engine.ReadStereo(buffer, offset, count);
     }
 }
+
 
 
 
