@@ -270,7 +270,6 @@ public sealed class MainForm : Form
     private void UpdateReadout()
     {
         double d = Math.Sqrt(_x * _x + _y * _y + _z * _z);
-        double gain = 1.0 / (1.0 + (Math.Max(d, HeadRadius) - HeadRadius) / (1.0 - HeadRadius));
         double rSlice = Math.Abs(_y) < HeadRadius ? Math.Sqrt(HeadRadius * HeadRadius - _y * _y) : 0.0;
 
         _readoutLabel.Text =
@@ -278,7 +277,7 @@ public sealed class MainForm : Form
             $"Y: {_y:+0.00;-0.00;0.00}\n" +
             $"Z: {_z:+0.00;-0.00;0.00}\n\n" +
             $"d: {d:0.00}\n" +
-            $"Gain: {gain * 100:0}%\n" +
+            $"Gain: 0.00 dB\n" +
             $"r_slice: {rSlice:0.00}";
     }
 
@@ -353,3 +352,4 @@ public sealed class MainForm : Form
         public DoubleBufferedPanel() => DoubleBuffered = true;
     }
 }
+

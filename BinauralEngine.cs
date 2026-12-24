@@ -62,7 +62,7 @@ public sealed class BinauralEngine : IDisposable
     private readonly float[] _activeRightIr = new float[IrLength];
     private readonly float[] _delayLine = new float[IrLength];
     private int _delayIdx;
-    private float _currentGain = 0.5f;
+    private float _currentGain = 1.0f;
 
     // UI-thread position state
     private double _x;
@@ -290,8 +290,8 @@ public sealed class BinauralEngine : IDisposable
         double d = Math.Sqrt(_x * _x + _y * _y + _z * _z);
         if (d < HeadRadius) d = HeadRadius;
 
-        // Volume curve: 100% at d=0.10, 50% at d=1.00
-        float targetGain = (float)(1.0 / (1.0 + (d - HeadRadius) / (1.0 - HeadRadius)));
+        // Unity gain (0.00 dB) at all distances; XYZ controls spatial positioning only
+        const float targetGain = 1.0f;
 
         // Azimuth: 0° = front (+Z), +90° = right (+X), -90° = left (-X), ±180° = back (-Z)
         double azDeg = NormalizeAzimuth(Math.Atan2(_x, _z) * (180.0 / Math.PI));
@@ -552,3 +552,4 @@ public sealed class BinauralEngine : IDisposable
         public int Read(float[] buffer, int offset, int count) => _engine.ReadStereo(buffer, offset, count);
     }
 }
+
