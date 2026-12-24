@@ -192,6 +192,9 @@ public sealed class MainForm : Form
         };
         Controls.Add(_statusLabel);
 
+        // Sync initial UI state explicitly to engine
+        _engine.SetMasterVolume(_masterVolSlider.Value / 100f);
+        _engine.SetLoop(_loopCheck.Checked);
         SyncEngine();
         UpdateReadout();
 
@@ -350,5 +353,3 @@ public sealed class MainForm : Form
         public DoubleBufferedPanel() => DoubleBuffered = true;
     }
 }
-
-

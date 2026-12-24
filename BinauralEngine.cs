@@ -1,5 +1,7 @@
-﻿using System.Reflection;
+﻿using System.Globalization;
+using System.Reflection;
 using NAudio.Wave;
+using NAudio.Wave.SampleProviders;
 
 namespace Binaural3DVirtualizer;
 
@@ -16,215 +18,265 @@ public sealed class BinauralEngine : IDisposable
     public const double HeadRadius = 0.10;
     public const int SampleRate = 48000;
 
-    private WaveOutEvent? _output;
-    private float[] _monoSource = Array.Empty<float>();
-    private int _sourcePos;
-    private bool _loop = true;
-    private bool _isPlaying;
+    private const int IrLength = 256;
+    private const float IrPeakTarget = 1.0f; // 0.00 dB unit-peak normalization
+    private const float IrSmooth = 0.004f;
+    private const float GainSmooth = 0.005f;
 
-    private readonly object _lock = new();
-    private double _x = 0.0;
-    private double _y = 0.0;
-    private double _z = -0.60;
+    private sealed class SpatialSnapshot
+    {
+        public float[] LeftIr { get; init; } = Array.Empty<float>();
+        public float[] RightIr { get; init; } = Array.Empty<float>();
+        public float TargetGain { get; init; }
+    }
+
+    private sealed class ElevationRing
+    {
+        public double ElevationDeg { get; init; }
+        public HrirEntry[] Entries { get; init; } = Array.Empty<HrirEntry>();
+    }
 
     private readonly List<HrirEntry> _hrirDatabase = new();
-    private readonly int _irLength = 128;
-    private float[] _activeLeftIr;
-    private float[] _activeRightIr;
-    private float[] _targetLeftIr;
-    private float[] _targetRightIr;
-    private float[] _delayLine;
+    private ElevationRing[] _elevationRings = Array.Empty<ElevationRing>();
+    private bool _usingMeasuredDataset;
+
+    // UI-thread scratch buffers for bilinear ring interpolation
+    private readonly float[] _ringLowL = new float[IrLength];
+    private readonly float[] _ringLowR = new float[IrLength];
+    private readonly float[] _ringHighL = new float[IrLength];
+    private readonly float[] _ringHighR = new float[IrLength];
+    private readonly float[] _workLeftIr = new float[IrLength];
+    private readonly float[] _workRightIr = new float[IrLength];
+
+    // Lock-free shared state between UI thread and audio callback
+    private SpatialSnapshot _pendingSnapshot = new();
+    private volatile float _masterVolume = 0.25f; // Matches MainForm default 25% (-12.04 dB)
+    private volatile bool _loop = true;
+    private volatile bool _isPlaying;
+    private float[] _monoSource = Array.Empty<float>();
+    private int _sourcePos;
+    private int _sourceGeneration;
+
+    // Audio-thread-only DSP state
+    private readonly float[] _activeLeftIr = new float[IrLength];
+    private readonly float[] _activeRightIr = new float[IrLength];
+    private readonly float[] _delayLine = new float[IrLength];
     private int _delayIdx;
     private float _currentGain = 0.5f;
-    private float _targetGain = 0.5f;
-    private float _masterVolume = 0.25f;
-    private bool _usingMeasuredDataset;
+
+    // UI-thread position state
+    private double _x;
+    private double _y;
+    private double _z = -0.60;
+
+    private WaveOutEvent? _output;
+    private BinauralSampleProvider? _sampleProvider;
 
     public bool UsingMeasuredDataset => _usingMeasuredDataset;
     public string DatasetStatus { get; private set; } = "Fallback analytical IR (no embedded HRIR .wav files found)";
 
     public BinauralEngine()
     {
-        _activeLeftIr = new float[_irLength];
-        _activeRightIr = new float[_irLength];
-        _targetLeftIr = new float[_irLength];
-        _targetRightIr = new float[_irLength];
-        _delayLine = new float[_irLength];
-
         TryLoadEmbeddedHrir();
         UpdateSpatialTarget();
-        Array.Copy(_targetLeftIr, _activeLeftIr, _irLength);
-        Array.Copy(_targetRightIr, _activeRightIr, _irLength);
-        _currentGain = _targetGain;
+
+        var initial = Volatile.Read(ref _pendingSnapshot);
+        Array.Copy(initial.LeftIr, _activeLeftIr, IrLength);
+        Array.Copy(initial.RightIr, _activeRightIr, IrLength);
+        _currentGain = initial.TargetGain;
     }
 
-        public void TryLoadEmbeddedHrir()
+    public void TryLoadEmbeddedHrir()
     {
         _hrirDatabase.Clear();
+        _elevationRings = Array.Empty<ElevationRing>();
         _usingMeasuredDataset = false;
 
-        var asm = Assembly.GetExecutingAssembly();
-        var names = asm.GetManifestResourceNames()
-            .Where(n => n.Contains(".hrir.", StringComparison.OrdinalIgnoreCase)
-                     && n.EndsWith(".wav", StringComparison.OrdinalIgnoreCase));
+        var assembly = Assembly.GetExecutingAssembly();
+        var resourceNames = assembly.GetManifestResourceNames()
+            .Where(n => n.EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
-        foreach (var resName in names)
+        bool hasNorthPole = false;
+        bool hasSouthPole = false;
+
+        foreach (var resName in resourceNames)
         {
-            var filePart = resName.Split(".hrir.", StringSplitOptions.RemoveEmptyEntries).Last();
-            var stem = Path.GetFileNameWithoutExtension(filePart);
-            if (!TryParseAngles(stem, out double az, out double el))
-                continue;
-
-            try
+            if (!TryExtractStem(resName, out string stem) ||
+                !TryParseAngles(stem, out double az, out double el))
             {
-                using var stream = asm.GetManifestResourceStream(resName);
-                if (stream == null) continue;
-
-                using var reader = new WaveFileReader(stream);
-                var sp = reader.ToSampleProvider();
-                int channels = sp.WaveFormat.Channels;
-                if (channels < 2) continue;
-
-                var buffer = new float[channels * _irLength];
-                int read = sp.Read(buffer, 0, buffer.Length);
-                int frames = read / channels;
-                if (frames <= 0) continue;
-
-                var left = new float[_irLength];
-                var right = new float[_irLength];
-                for (int i = 0; i < Math.Min(frames, _irLength); i++)
-                {
-                    left[i] = buffer[i * channels];
-                    right[i] = buffer[i * channels + 1];
-                }
-
-                _hrirDatabase.Add(new HrirEntry
-                {
-                    AzimuthDeg = az,
-                    ElevationDeg = el,
-                    Left = left,
-                    Right = right
-                });
+                continue;
             }
-            catch { }
+
+            // Deduplicate redundant azimuth measurements at ±90° poles
+            if (el >= 89.9)
+            {
+                if (hasNorthPole) continue;
+                hasNorthPole = true;
+            }
+            else if (el <= -89.9)
+            {
+                if (hasSouthPole) continue;
+                hasSouthPole = true;
+            }
+
+            using var stream = assembly.GetManifestResourceStream(resName);
+            if (stream == null) continue;
+
+            using var reader = new WaveFileReader(stream);
+            ISampleProvider sp = reader.ToSampleProvider();
+            if (sp.WaveFormat.SampleRate != SampleRate)
+            {
+                sp = new WdlResamplingSampleProvider(sp, SampleRate);
+            }
+
+            int channels = sp.WaveFormat.Channels;
+            if (channels < 2) continue;
+
+            var buffer = new float[channels * IrLength];
+            int totalRead = 0;
+            while (totalRead < buffer.Length)
+            {
+                int read = sp.Read(buffer, totalRead, buffer.Length - totalRead);
+                if (read <= 0) break;
+                totalRead += read;
+            }
+
+            int frames = totalRead / channels;
+            if (frames <= 0) continue;
+
+            var left = new float[IrLength];
+            var right = new float[IrLength];
+            int copyFrames = Math.Min(frames, IrLength);
+            for (int i = 0; i < copyFrames; i++)
+            {
+                left[i] = buffer[i * channels];
+                right[i] = buffer[i * channels + 1];
+            }
+
+            _hrirDatabase.Add(new HrirEntry
+            {
+                AzimuthDeg = NormalizeAzimuth(az),
+                ElevationDeg = el,
+                Left = left,
+                Right = right
+            });
         }
 
         if (_hrirDatabase.Count > 0)
         {
-            float globalMax = 0f;
+            // Global unit-peak normalization preserves natural L/R balance without +7.96 dB boost
+            float maxAbs = 0f;
             foreach (var entry in _hrirDatabase)
             {
-                for (int i = 0; i < _irLength; i++)
+                for (int i = 0; i < IrLength; i++)
                 {
-                    float al = Math.Abs(entry.Left[i]);
-                    float ar = Math.Abs(entry.Right[i]);
-                    if (al > globalMax) globalMax = al;
-                    if (ar > globalMax) globalMax = ar;
+                    float aL = Math.Abs(entry.Left[i]);
+                    float aR = Math.Abs(entry.Right[i]);
+                    if (aL > maxAbs) maxAbs = aL;
+                    if (aR > maxAbs) maxAbs = aR;
                 }
             }
-            if (globalMax > 1e-5f)
+
+            if (maxAbs > 1e-6f)
             {
-                float globalScale = 0.5f / globalMax;
+                float scale = IrPeakTarget / maxAbs;
                 foreach (var entry in _hrirDatabase)
                 {
-                    for (int i = 0; i < _irLength; i++)
+                    for (int i = 0; i < IrLength; i++)
                     {
-                        entry.Left[i] *= globalScale;
-                        entry.Right[i] *= globalScale;
+                        entry.Left[i] *= scale;
+                        entry.Right[i] *= scale;
                     }
                 }
             }
-        }
 
-        if (_hrirDatabase.Count > 0)
-        {
+            // Build sorted elevation rings once on load
+            _elevationRings = _hrirDatabase
+                .GroupBy(e => Math.Round(e.ElevationDeg, 1))
+                .OrderBy(g => g.Key)
+                .Select(g => new ElevationRing
+                {
+                    ElevationDeg = g.Key,
+                    Entries = g.OrderBy(e => e.AzimuthDeg).ToArray()
+                })
+                .ToArray();
+
             _usingMeasuredDataset = true;
-            DatasetStatus = $"Loaded {_hrirDatabase.Count} embedded HRIR pairs";
+            DatasetStatus = $"SADIE II D1 loaded: {_hrirDatabase.Count} unique HRIRs ({_elevationRings.Length} rings, {IrLength} samples @ {SampleRate} Hz)";
         }
-    }
-
-
-    private static bool TryParseAngles(string name, out double az, out double el)
-    {
-        az = 0;
-        el = 0;
-
-        // Format: az_+030_el_-10
-        var azIdx = name.IndexOf("az_", StringComparison.OrdinalIgnoreCase);
-        var elIdx = name.IndexOf("_el_", StringComparison.OrdinalIgnoreCase);
-        if (azIdx >= 0 && elIdx > azIdx)
+        else
         {
-            var azStr = name.Substring(azIdx + 3, elIdx - (azIdx + 3));
-            var elStr = name.Substring(elIdx + 4);
-            if (double.TryParse(azStr, out az) && double.TryParse(elStr, out el))
-                return true;
+            DatasetStatus = "Fallback analytical IR (no embedded HRIR .wav files found)";
         }
-
-        return false;
     }
 
     public void LoadWav(string filePath)
     {
-        Stop();
         using var reader = new AudioFileReader(filePath);
-        int channels = reader.WaveFormat.Channels;
+        ISampleProvider sp = reader;
+        if (sp.WaveFormat.SampleRate != SampleRate)
+        {
+            sp = new WdlResamplingSampleProvider(sp, SampleRate);
+        }
+
+        int channels = sp.WaveFormat.Channels;
         var allSamples = new List<float>();
-        var chunk = new float[reader.WaveFormat.SampleRate * channels];
+        var chunk = new float[SampleRate * channels];
         int read;
-        while ((read = reader.Read(chunk, 0, chunk.Length)) > 0)
+        while ((read = sp.Read(chunk, 0, chunk.Length)) > 0)
         {
             int frames = read / channels;
-            for (int i = 0; i < frames; i++)
+            for (int f = 0; f < frames; f++)
             {
-                float sum = 0;
+                float sum = 0f;
+                int baseIdx = f * channels;
                 for (int c = 0; c < channels; c++)
-                    sum += chunk[i * channels + c];
+                {
+                    sum += chunk[baseIdx + c];
+                }
                 allSamples.Add(sum / channels);
             }
         }
 
-        lock (_lock)
-        {
-            _monoSource = allSamples.ToArray();
-            _sourcePos = 0;
-        }
+        Volatile.Write(ref _monoSource, allSamples.ToArray());
+        Volatile.Write(ref _sourcePos, 0);
+        Interlocked.Increment(ref _sourceGeneration);
     }
 
     public void SetPosition(double x, double y, double z)
     {
-        lock (_lock)
-        {
-            _x = x;
-            _y = y;
-            _z = z;
-            UpdateSpatialTarget();
-        }
+        _x = x;
+        _y = y;
+        _z = z;
+        UpdateSpatialTarget();
     }
 
     public void SetMasterVolume(float volume)
     {
-        lock (_lock) _masterVolume = Math.Clamp(volume, 0f, 1f);
+        _masterVolume = Math.Clamp(volume, 0f, 1f);
     }
 
     public void SetLoop(bool loop)
     {
-        lock (_lock) _loop = loop;
+        _loop = loop;
     }
 
     public void Play()
     {
-        if (_monoSource.Length == 0)
-            return;
-
         if (_output == null)
         {
-            var provider = new BinauralSampleProvider(this);
-            _output = new WaveOutEvent { DesiredLatency = 60 };
-            _output.Init(provider);
+            _sampleProvider = new BinauralSampleProvider(this);
+            _output = new WaveOutEvent { DesiredLatency = 80 };
+            _output.Init(_sampleProvider);
         }
 
         _isPlaying = true;
-        _output.Play();
+        if (_output.PlaybackState != PlaybackState.Playing)
+        {
+            _output.Play();
+        }
     }
 
     public void Stop()
@@ -238,142 +290,257 @@ public sealed class BinauralEngine : IDisposable
         double d = Math.Sqrt(_x * _x + _y * _y + _z * _z);
         if (d < HeadRadius) d = HeadRadius;
 
-        // Exact user volume formula: 100% at d=0.10, 50% at d=1.00
-        _targetGain = (float)(1.0 / (1.0 + (d - HeadRadius) / (1.0 - HeadRadius)));
+        // Volume curve: 100% at d=0.10, 50% at d=1.00
+        float targetGain = (float)(1.0 / (1.0 + (d - HeadRadius) / (1.0 - HeadRadius)));
 
         // Azimuth: 0° = front (+Z), +90° = right (+X), -90° = left (-X), ±180° = back (-Z)
-        double azDeg = Math.Atan2(_x, _z) * (180.0 / Math.PI);
+        double azDeg = NormalizeAzimuth(Math.Atan2(_x, _z) * (180.0 / Math.PI));
         double horiz = Math.Sqrt(_x * _x + _z * _z);
         double elDeg = Math.Atan2(_y, horiz) * (180.0 / Math.PI);
 
-        if (_usingMeasuredDataset && _hrirDatabase.Count > 0)
+        if (_usingMeasuredDataset && _elevationRings.Length > 0)
         {
-            // Inverse-distance weighted interpolation across 4 nearest measured HRIR pairs
-            var nearest = _hrirDatabase
-                .Select(e => new { Entry = e, Dist = AngularDistanceDeg(azDeg, elDeg, e.AzimuthDeg, e.ElevationDeg) })
-                .OrderBy(a => a.Dist)
-                .Take(4)
-                .ToList();
+            ElevationRing lowerRing = _elevationRings[0];
+            ElevationRing upperRing = _elevationRings[^1];
 
-            Array.Clear(_targetLeftIr, 0, _irLength);
-            Array.Clear(_targetRightIr, 0, _irLength);
-
-            double weightSum = 0;
-            foreach (var item in nearest)
+            for (int r = 0; r < _elevationRings.Length; r++)
             {
-                double w = 1.0 / Math.Max(0.5, item.Dist * item.Dist);
-                weightSum += w;
-                for (int i = 0; i < _irLength; i++)
+                if (_elevationRings[r].ElevationDeg <= elDeg)
+                    lowerRing = _elevationRings[r];
+                if (_elevationRings[r].ElevationDeg >= elDeg)
                 {
-                    _targetLeftIr[i] += (float)(item.Entry.Left[i] * w);
-                    _targetRightIr[i] += (float)(item.Entry.Right[i] * w);
+                    upperRing = _elevationRings[r];
+                    break;
                 }
             }
 
-            float invW = (float)(1.0 / Math.Max(1e-6, weightSum));
-            for (int i = 0; i < _irLength; i++)
+            SampleRingAzimuth(lowerRing.Entries, azDeg, _ringLowL, _ringLowR);
+
+            if (Math.Abs(upperRing.ElevationDeg - lowerRing.ElevationDeg) < 1e-4)
             {
-                _targetLeftIr[i] *= invW;
-                _targetRightIr[i] *= invW;
+                Array.Copy(_ringLowL, _workLeftIr, IrLength);
+                Array.Copy(_ringLowR, _workRightIr, IrLength);
+            }
+            else
+            {
+                SampleRingAzimuth(upperRing.Entries, azDeg, _ringHighL, _ringHighR);
+
+                float tEl = (float)Math.Clamp(
+                    (elDeg - lowerRing.ElevationDeg) / (upperRing.ElevationDeg - lowerRing.ElevationDeg),
+                    0.0, 1.0);
+                float invTEl = 1f - tEl;
+
+                for (int i = 0; i < IrLength; i++)
+                {
+                    _workLeftIr[i] = _ringLowL[i] * invTEl + _ringHighL[i] * tEl;
+                    _workRightIr[i] = _ringLowR[i] * invTEl + _ringHighR[i] * tEl;
+                }
             }
         }
         else
         {
-            // Fallback fractional-delay ITD + ILD impulse so playback works immediately before adding HRIR files
-            double sinAz = Math.Clamp(_x / d, -1.0, 1.0);
-            double maxItdSamples = 0.00065 * SampleRate; // ~0.65 ms max ITD
-            double delayDiff = sinAz * maxItdSamples;
+            BuildFallbackIr(_x / d, _workLeftIr, _workRightIr);
+        }
 
-            double leftDelay = delayDiff > 0 ? delayDiff : 0;
-            double rightDelay = delayDiff < 0 ? -delayDiff : 0;
+        var snapshot = new SpatialSnapshot
+        {
+            LeftIr = (float[])_workLeftIr.Clone(),
+            RightIr = (float[])_workRightIr.Clone(),
+            TargetGain = targetGain
+        };
+        Volatile.Write(ref _pendingSnapshot, snapshot);
+    }
 
-            double leftGain = 1.0 - 0.35 * Math.Max(0, sinAz);
-            double rightGain = 1.0 - 0.35 * Math.Max(0, -sinAz);
+    private static void SampleRingAzimuth(HrirEntry[] ring, double targetAz, float[] outL, float[] outR)
+    {
+        if (ring.Length == 1)
+        {
+            Array.Copy(ring[0].Left, outL, IrLength);
+            Array.Copy(ring[0].Right, outR, IrLength);
+            return;
+        }
 
-            // Subtle elevation brightness cue
-            double elevFactor = Math.Clamp(_y / d, -1.0, 1.0);
-            double hfScale = 0.85 + 0.15 * elevFactor;
+        // Ring is pre-sorted ascending in [-180, 180)
+        int upperIdx = 0;
+        for (int i = 0; i < ring.Length; i++)
+        {
+            if (ring[i].AzimuthDeg >= targetAz)
+            {
+                upperIdx = i;
+                break;
+            }
+        }
 
-            BuildSimpleIr(_targetLeftIr, leftDelay, leftGain * hfScale);
-            BuildSimpleIr(_targetRightIr, rightDelay, rightGain * hfScale);
+        int lowerIdx = upperIdx - 1;
+        if (lowerIdx < 0) lowerIdx = ring.Length - 1;
+
+        var lower = ring[lowerIdx];
+        var upper = ring[upperIdx];
+
+        double span = upper.AzimuthDeg - lower.AzimuthDeg;
+        if (span < 0) span += 360.0;
+
+        double distFromLower = targetAz - lower.AzimuthDeg;
+        if (distFromLower < 0) distFromLower += 360.0;
+
+        float t = Math.Abs(span) > 1e-6 ? (float)Math.Clamp(distFromLower / span, 0.0, 1.0) : 0f;
+        float invT = 1f - t;
+
+        for (int i = 0; i < IrLength; i++)
+        {
+            outL[i] = lower.Left[i] * invT + upper.Left[i] * t;
+            outR[i] = lower.Right[i] * invT + upper.Right[i] * t;
         }
     }
 
-    private void BuildSimpleIr(float[] ir, double delaySamples, double gain)
+    private static void BuildFallbackIr(double sinAz, float[] outL, float[] outR)
     {
-        Array.Clear(ir, 0, ir.Length);
-        int idx = Math.Clamp((int)Math.Floor(delaySamples), 0, ir.Length - 2);
-        double frac = delaySamples - idx;
-        ir[idx] = (float)(gain * (1.0 - frac));
-        ir[idx + 1] = (float)(gain * frac);
+        Array.Clear(outL, 0, IrLength);
+        Array.Clear(outR, 0, IrLength);
+
+        sinAz = Math.Clamp(sinAz, -1.0, 1.0);
+        double maxItdSamples = 0.00065 * SampleRate;
+        double delayDiff = sinAz * maxItdSamples;
+
+        double leftDelay = delayDiff > 0 ? delayDiff : 0;
+        double rightDelay = delayDiff < 0 ? -delayDiff : 0;
+
+        double leftGain = 1.0 - 0.35 * Math.Max(0, sinAz);
+        double rightGain = 1.0 - 0.35 * Math.Max(0, -sinAz);
+
+        WriteFractionalImpulse(outL, leftDelay, (float)leftGain);
+        WriteFractionalImpulse(outR, rightDelay, (float)rightGain);
     }
 
-    private static double AngularDistanceDeg(double az1, double el1, double az2, double el2)
+    private static void WriteFractionalImpulse(float[] ir, double delaySamples, float gain)
     {
-        double dAz = az1 - az2;
-        while (dAz > 180) dAz -= 360;
-        while (dAz < -180) dAz += 360;
-        double dEl = el1 - el2;
-        return Math.Sqrt(dAz * dAz + dEl * dEl);
+        int idx0 = (int)Math.Floor(delaySamples);
+        float frac = (float)(delaySamples - idx0);
+        if (idx0 >= 0 && idx0 < IrLength) ir[idx0] += gain * (1f - frac);
+        if (idx0 + 1 >= 0 && idx0 + 1 < IrLength) ir[idx0 + 1] += gain * frac;
     }
 
     private int ReadStereo(float[] buffer, int offset, int count)
     {
         int frames = count / 2;
-        lock (_lock)
+        if (!_isPlaying)
         {
-            if (!_isPlaying || _monoSource.Length == 0)
-            {
-                Array.Clear(buffer, offset, count);
-                return count;
-            }
-
-            const float smooth = 0.004f;
-            for (int f = 0; f < frames; f++)
-            {
-                if (_sourcePos >= _monoSource.Length)
-                {
-                    if (_loop)
-                        _sourcePos = 0;
-                    else
-                    {
-                        _isPlaying = false;
-                        Array.Clear(buffer, offset + f * 2, (frames - f) * 2);
-                        break;
-                    }
-                }
-
-                _delayLine[_delayIdx] = _monoSource[_sourcePos++];
-                _currentGain += (_targetGain - _currentGain) * smooth;
-
-                float outL = 0;
-                float outR = 0;
-                for (int i = 0; i < _irLength; i++)
-                {
-                    _activeLeftIr[i] += (_targetLeftIr[i] - _activeLeftIr[i]) * smooth;
-                    _activeRightIr[i] += (_targetRightIr[i] - _activeRightIr[i]) * smooth;
-
-                    int dIdx = _delayIdx - i;
-                    if (dIdx < 0) dIdx += _irLength;
-                    float s = _delayLine[dIdx];
-                    outL += s * _activeLeftIr[i];
-                    outR += s * _activeRightIr[i];
-                }
-
-                _delayIdx++;
-                if (_delayIdx >= _irLength) _delayIdx = 0;
-
-                buffer[offset + f * 2] = Math.Clamp(outL * _currentGain * _masterVolume * 2.5f, -1f, 1f);
-                buffer[offset + f * 2 + 1] = Math.Clamp(outR * _currentGain * _masterVolume * 2.5f, -1f, 1f);
-            }
+            Array.Clear(buffer, offset, count);
+            return count;
         }
+
+        int gen = Volatile.Read(ref _sourceGeneration);
+        float[] source = Volatile.Read(ref _monoSource);
+        if (source.Length == 0)
+        {
+            Array.Clear(buffer, offset, count);
+            return count;
+        }
+
+        SpatialSnapshot snap = Volatile.Read(ref _pendingSnapshot);
+        float[] targetL = snap.LeftIr;
+        float[] targetR = snap.RightIr;
+        float targetGain = snap.TargetGain;
+        float masterVol = _masterVolume;
+        bool loop = _loop;
+        int srcPos = Volatile.Read(ref _sourcePos);
+
+        for (int f = 0; f < frames; f++)
+        {
+            if (srcPos >= source.Length)
+            {
+                if (loop)
+                {
+                    srcPos = 0;
+                }
+                else
+                {
+                    int remaining = (frames - f) * 2;
+                    Array.Clear(buffer, offset + f * 2, remaining);
+                    _isPlaying = false;
+                    break;
+                }
+            }
+
+            float sample = source[srcPos++];
+            _delayLine[_delayIdx] = sample;
+
+            _currentGain += (targetGain - _currentGain) * GainSmooth;
+
+            float outL = 0f;
+            float outR = 0f;
+            int dIdx = _delayIdx;
+
+            for (int i = 0; i < IrLength; i++)
+            {
+                float al = _activeLeftIr[i] + (targetL[i] - _activeLeftIr[i]) * IrSmooth;
+                float ar = _activeRightIr[i] + (targetR[i] - _activeRightIr[i]) * IrSmooth;
+                _activeLeftIr[i] = al;
+                _activeRightIr[i] = ar;
+
+                float x = _delayLine[dIdx];
+                outL += x * al;
+                outR += x * ar;
+
+                dIdx--;
+                if (dIdx < 0) dIdx = IrLength - 1;
+            }
+
+            _delayIdx++;
+            if (_delayIdx >= IrLength) _delayIdx = 0;
+
+            float g = _currentGain * masterVol;
+            buffer[offset + f * 2] = Math.Clamp(outL * g, -1f, 1f);
+            buffer[offset + f * 2 + 1] = Math.Clamp(outR * g, -1f, 1f);
+        }
+
+        // Only commit position if LoadWav() didn't swap in a new file mid-block
+        if (Volatile.Read(ref _sourceGeneration) == gen)
+        {
+            Volatile.Write(ref _sourcePos, srcPos);
+        }
+
         return count;
+    }
+
+    private static double NormalizeAzimuth(double azDeg)
+    {
+        double a = ((azDeg + 180.0) % 360.0 + 360.0) % 360.0 - 180.0;
+        return a >= 180.0 ? -180.0 : a;
+    }
+
+    private static bool TryExtractStem(string resourceName, out string stem)
+    {
+        stem = string.Empty;
+        if (!resourceName.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)) return false;
+
+        string withoutExt = resourceName[..^4];
+        int azIdx = withoutExt.LastIndexOf("az_", StringComparison.OrdinalIgnoreCase);
+        stem = azIdx >= 0 ? withoutExt[azIdx..] : withoutExt;
+        return stem.Length > 0;
+    }
+
+    private static bool TryParseAngles(string name, out double az, out double el)
+    {
+        az = 0;
+        el = 0;
+
+        int azIdx = name.IndexOf("az_", StringComparison.OrdinalIgnoreCase);
+        int elIdx = name.IndexOf("_el_", StringComparison.OrdinalIgnoreCase);
+        if (azIdx < 0 || elIdx <= azIdx) return false;
+
+        string azStr = name.Substring(azIdx + 3, elIdx - (azIdx + 3));
+        string elStr = name.Substring(elIdx + 4);
+
+        return double.TryParse(azStr, NumberStyles.Float, CultureInfo.InvariantCulture, out az)
+            && double.TryParse(elStr, NumberStyles.Float, CultureInfo.InvariantCulture, out el);
     }
 
     public void Dispose()
     {
-        _output?.Stop();
+        _isPlaying = false;
         _output?.Dispose();
+        _output = null;
     }
 
     private sealed class BinauralSampleProvider : ISampleProvider
@@ -385,8 +552,3 @@ public sealed class BinauralEngine : IDisposable
         public int Read(float[] buffer, int offset, int count) => _engine.ReadStereo(buffer, offset, count);
     }
 }
-
-
-
-
-
